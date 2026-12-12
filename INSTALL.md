@@ -61,53 +61,89 @@
 1. Configure the additional USB network [interface](https://man.openbsd.org/hostname.if.5). Assign `10.125.125.1/24` on the sender and `10.125.125.2/24` on the receiver.
 
 # Diode setup
-Clone this repo or download the latest .zip file and extract. Then `cd` into the directory.
+The diode is installed from the OpenBSD package attached to each
+[release](https://github.com/svenseeberg/data-diode/releases). Pick the
+package matching the OpenBSD release on your Pis (`uname -r`), e.g.
+`diode-4.1.0-openbsd80.tgz` for OpenBSD 8.0. The same package contains both
+the sender and the receiver.
 
-## Receiver setup
-1. Create a user `diode`.
-1. Copy the rc.d file:
-   ```
-   cp ./etc/rc.d/diode_receive /etc/rc.d/
-   ```
-1. Optional: to enable UDP packet forwarding, edit the `/etc/rc.d/diode_receive` and append the `--udp-target-port PORTNUM --udp-target-ip IPADDR` to the `daemon_flags` string.
-1. Optional: if you're using an Arduino with display, allow the `diode` user to write to the serial port:
-   ```sh
-   usermod -G dialer diode
-   ```
-1. Edit the device paths in `/etc/rc.d/diode_receive`. If you do not have an Arduino with LCD display connected, remove the `--arduino` parameter.
-1. Create the directory to which the received files are written.
-1. Copy the main program:
-   ```
-   wget https://github.com/svenseeberg/data-diode/releases/download/v4.0.0/diode_receive-aarch64-openbsd-7.8 -o /usr/local/bin/diode_receive
-   ```
-1. Enable the service:
-   ```
-   rcctl enable diode_receive
-   rcctl start diode_receive
-   ```
+Set up the sender first: it has internet access and is used to download the
+package for the receiver.
 
 ## Sender setup
 1. Create a user `diode`:
    ```sh
    adduser diode
    ```
-1. Copy the rc.d file:
+1. Install the package:
+   ```sh
+   V=4.1.0
+   R=$(uname -r | tr -d .)
+   pkg_add -D unsigned \
+       https://github.com/svenseeberg/data-diode/releases/download/v$V/diode-$V-openbsd$R.tgz
    ```
-   wget https://github.com/svenseeberg/data-diode/releases/download/v4.0.0/diode_send-aarch64-openbsd-7.8 -o /usr/local/bin/diode_send
+1. Create the directory from which the files are read:
+   ```sh
+   mkdir -p /home/diode/send
+   chown diode /home/diode/send
    ```
-1. Edit the device paths in `/etc/rc.d/diode_send`.
-1. Optional: to enable UDP packet forwarding, edit the `/etc/rc.d/diode_send` and append the `--udp-port PORTNUM --udp-ip IPADDR` to the `daemon_flags` string.
-1. Optional: if you're not using an Arduino, remove the `--arduino` argument in the `/etc/rc.d/diode_`
-1. Create the directory from wich the files are read.
-1. Copy the main program:
-   ```
-   cp ./bin/diode_send /usr/local/bin/
+1. Set the flags. Optional: to enable UDP packet forwarding, append `--udp-port PORTNUM --udp-ip IPADDR`.
+   ```sh
+   rcctl set diode_send flags --directory /home/diode/send
    ```
 1. Enable the service:
-   ```
+   ```sh
    rcctl enable diode_send
    rcctl start diode_send
    ```
+
+## Receiver setup
+1. Create a user `diode`:
+   ```sh
+   adduser diode
+   ```
+1. Optional: if you're using an Arduino with display, allow the `diode` user to write to the serial port:
+   ```sh
+   usermod -G dialer diode
+   ```
+1. Transfer the package to the receiver, e.g. by dropping it into `/home/diode/send` on an already
+   running diode, or with a USB drive. Keep the file name unchanged, `pkg_add` requires it to match
+   the package name. Then install it:
+   ```sh
+   pkg_add -D unsigned ./diode-4.1.0-openbsd80.tgz
+   ```
+1. Create the directory to which the received files are written:
+   ```sh
+   mkdir -p /home/diode/receive
+   chown diode /home/diode/receive
+   ```
+1. Set the flags. Remove `--arduino /dev/cuaU0` if you do not have an Arduino with LCD display
+   connected. Optional: to enable UDP packet forwarding, append
+   `--udp-target-port PORTNUM --udp-target-ip IPADDR`.
+   ```sh
+   rcctl set diode_receive flags --directory /home/diode/receive --arduino /dev/cuaU0
+   ```
+1. Enable the service:
+   ```sh
+   rcctl enable diode_receive
+   rcctl start diode_receive
+   ```
+
+Use `rcctl set` rather than editing `/etc/rc.d/diode_*`: the scripts belong to the package and are
+replaced on updates.
+
+## Updating the diode
+Install the newer package the same way (sender first, then transfer it to the receiver) and restart
+the services:
+```sh
+pkg_add -D unsigned ./diode-<version>-openbsd<release>.tgz
+rcctl restart diode_send      # or diode_receive
+```
+
+## Without the package
+On OpenBSD releases without a package, or on Linux, build the binaries from source (see
+[README.md](README.md#building-from-source)), copy them to `/usr/local/bin/` and the scripts from
+`etc/rc.d/` (OpenBSD) or `etc/systemd/` (Linux) into place.
 
 ## Set Up OpenBSD Mirror on Receiver
 

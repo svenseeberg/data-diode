@@ -168,13 +168,58 @@ cargo run --release --features arduino --bin diode_receive -- \
 UDP forwarding through the diode is enabled by passing `--udp-port` on the
 sender and `--udp-target-port`/`--udp-target-ip` on the receiver.
 
-## Installation instructions
-For details about the installation, read [INSTALL.md](INSTALL.md). For
-instructions about updating the OpenBSD release, read
-[UPDATE.md](UPDATE.md). The UPDATE.md also documents how to set up and
-maintain/sync an OpenBSD mirror in the internal network.
+## Installation
+The recommended way to install the diode is the OpenBSD package attached to
+each [release](https://github.com/svenseeberg/data-diode/releases). There is
+one package per supported OpenBSD release on arm64, named
+`diode-<version>-openbsd<release>.tgz` (e.g. `diode-4.1.0-openbsd80.tgz` for
+OpenBSD 8.0). Each package contains `diode_send`, `diode_receive` (with
+Arduino LCD support) and the matching `rc.d` scripts.
 
-Compatible OpenBSD versions: 7.2 to 7.9.
+On a machine with internet access (the sender), install it directly:
+
+```sh
+V=4.1.0                        # release to install
+R=$(uname -r | tr -d .)        # e.g. 80 for OpenBSD 8.0
+pkg_add -D unsigned \
+    https://github.com/svenseeberg/data-diode/releases/download/v$V/diode-$V-openbsd$R.tgz
+```
+
+The receiver is air-gapped, so download the package on the sender (or any
+online machine), transfer it, and install the local file. Do not rename the
+file: `pkg_add` requires the file name to match the package name.
+
+```sh
+pkg_add -D unsigned ./diode-4.1.0-openbsd80.tgz
+```
+
+The packages are unsigned, hence `-D unsigned`. Updating works the same way
+with a newer package; `pkg_delete diode` removes it again.
+
+Configure the daemons with `rcctl` instead of editing the scripts in
+`/etc/rc.d`, as those are replaced on package updates:
+
+```sh
+# sender
+rcctl set diode_send flags --directory /home/diode/send
+rcctl enable diode_send
+rcctl start diode_send
+
+# receiver
+rcctl set diode_receive flags --directory /home/diode/receive --arduino /dev/cuaU0
+rcctl enable diode_receive
+rcctl start diode_receive
+```
+
+For the complete setup (OpenBSD on the Raspberry Pi, the `diode` user,
+network configuration, optional UDP forwarding), read
+[INSTALL.md](INSTALL.md). For instructions about updating the OpenBSD
+release, read [UPDATE.md](UPDATE.md). The UPDATE.md also documents how to
+set up and maintain/sync an OpenBSD mirror in the internal network.
+
+Packages are built for the currently supported OpenBSD releases (7.9 and
+8.0). On other systems, including Linux, [build from
+source](#building-from-source).
 
 ## Required Hardware
 * 2x Raspberry Pi 4B
