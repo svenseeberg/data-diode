@@ -211,6 +211,7 @@ dependencies = [
  "libc",
  "log",
  "reed-solomon-simd",
+ "sha2",
 ]
 
 [[package]]

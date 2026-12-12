@@ -85,7 +85,11 @@ Configuration file `etc/openbsd-mirror.conf` tracks which packages to download v
 - **Hash verification:** MD5 (`md-5`) on the wire for per-chunk integrity.
   The receiver additionally computes a SHA-256 of the finalized output file
   and logs it (see `finish_file` in `diode_receive/src/main.rs`). Use that
-  digest for any consumer-side integrity check. (`bin/merge_files` performs
+  digest for any consumer-side integrity check. The sender puts its own
+  SHA-256 of the file in the two hash fields of the END packet; the receiver
+  compares it before renaming `<name>.partial` and fails the transfer on a
+  mismatch or if any batch never arrived. An END with all-zero hash fields
+  (older sender) is accepted with a warning. (`bin/merge_files` performs
   a SHA-256 verification step against the manifest produced by
   `bin/split_files`.)
 - **Logging:** Dual console + syslog output. Strings that come from remote

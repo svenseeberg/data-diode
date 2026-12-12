@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::net::UdpSocket;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use log::{error, info, warn};
+use sha2::{Digest, Sha256};
 
 use diode_common::hash::md5_hex;
 use diode_common::logging::init_logger;
@@ -109,6 +110,11 @@ struct ReceiveState {
     bytes_buffered: usize,
     failed: bool,
     output: Option<File>,
+    /// Running SHA-256 over the bytes written to `output`. Batches are
+    /// finalized strictly in ascending order and each exactly once, so
+    /// feeding every written chunk through here yields the digest of the
+    /// whole file without re-reading it from disk at END.
+    hasher: Sha256,
 }
 
 impl ReceiveState {
@@ -125,6 +131,7 @@ impl ReceiveState {
             bytes_buffered: 0,
             failed: false,
             output: None,
+            hasher: Sha256::new(),
         }
     }
 }
@@ -474,6 +481,7 @@ fn finalize_current_batch(state: &mut ReceiveState) -> Result<(), String> {
             return Err(format!("Chunk {} still missing after reconstruction", abs_idx));
         };
         file.write_all(chunk).map_err(|e| format!("write: {}", e))?;
+        state.hasher.update(chunk);
     }
 
     state.data_buffer.clear();
@@ -503,30 +511,48 @@ fn advance_to_batch(state: &mut ReceiveState, target_batch: u64) {
     }
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
-    use sha2::{Digest, Sha256};
-    let file = File::open(path).map_err(|e| format!("open {}: {}", path.display(), e))?;
-    let mut reader = BufReader::with_capacity(1024 * 1024, file);
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("read {}: {}", path.display(), e))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
+/// Extract the sender's whole-file SHA-256 from an END packet. The 64 hex
+/// characters are split across the two 32-byte hash fields. Returns `None`
+/// when both fields are all `0` (a sender that predates the digest), in which
+/// case the receiver cannot verify the file end to end.
+fn end_digest(packet: &Packet) -> Option<String> {
+    let mut raw = Vec::with_capacity(64);
+    raw.extend_from_slice(&packet.path_hash);
+    raw.extend_from_slice(&packet.data_hash);
+    if raw.iter().all(|&b| b == b'0') {
+        return None;
     }
-    Ok(hex::encode(hasher.finalize()))
+    Some(String::from_utf8_lossy(&raw).to_ascii_lowercase())
 }
 
-fn finish_file(state: &mut ReceiveState, stats: &mut Stats, output_dir: &Path) {
+/// Index of the last batch that holds data for a file of `file_size` bytes.
+fn last_batch_index(file_size: u64) -> u64 {
+    let total_chunks = file_size.div_ceil(CHUNK_SIZE as u64);
+    total_chunks.div_ceil(BATCH_DATA_CHUNKS as u64).saturating_sub(1)
+}
+
+fn finish_file(
+    state: &mut ReceiveState,
+    stats: &mut Stats,
+    output_dir: &Path,
+    expected_sha256: Option<String>,
+) {
     let rel_path = match state.file_path.clone() {
         Some(p) => p,
         None => return,
     };
     let safe = log_safe(&rel_path);
+
+    // END may arrive while we are still short of the last batch (every
+    // packet of the trailing batch(es) was lost). Walk through the batches
+    // that never started so their absence fails the transfer instead of
+    // leaving a preallocated, zero-filled tail in a file reported as good.
+    if !state.failed {
+        let last_batch = last_batch_index(state.file_size);
+        if state.current_batch < last_batch {
+            advance_to_batch(state, last_batch);
+        }
+    }
 
     if !state.failed {
         if let Err(e) = finalize_current_batch(state) {
@@ -548,6 +574,36 @@ fn finish_file(state: &mut ReceiveState, stats: &mut Stats, output_dir: &Path) {
         return;
     }
 
+    // Digest of everything written, accumulated batch by batch in
+    // `finalize_current_batch` so END does not have to re-read the file
+    // (which would stall the packet worker for large files). Reaching this
+    // point means every batch up to the last one was finalized, so the
+    // running hash covers the whole file. When the sender supplied its own
+    // SHA-256 in END, a mismatch fails the transfer before the file is
+    // published under its final name.
+    let digest = hex::encode(std::mem::take(&mut state.hasher).finalize());
+    match (&expected_sha256, &digest) {
+        (Some(want), got) if want == got => {}
+        (Some(want), got) => {
+            error!(
+                "SHA-256 mismatch for {:?} (safe: {:?}): sender {:?}, receiver {:?}",
+                rel_path,
+                safe,
+                log_safe(want),
+                got
+            );
+            let _ = fs::remove_file(&partial);
+            mark_failure(output_dir, &rel_path);
+            reset_transfer(state, stats, false);
+            return;
+        }
+        (None, _) => warn!(
+            "END for {:?} (safe: {:?}) carries no SHA-256 (old sender?); \
+             file is not verified end to end",
+            rel_path, safe
+        ),
+    }
+
     let final_path = output_dir.join(&rel_path);
     if let Err(e) = fs::rename(&partial, &final_path) {
         error!(
@@ -560,25 +616,14 @@ fn finish_file(state: &mut ReceiveState, stats: &mut Stats, output_dir: &Path) {
         return;
     }
 
-    // Compute the digest of the *finalized* output file so that an operator
-    // (or the air-gapped consumer, e.g. `sha256 -C` in bin/merge_files) has a
-    // strong, collision-resistant integrity check independent of the per-chunk
-    // MD5 verification used on the wire. The wire MD5 is only a defense-
-    // against-bit-rot check; this digest is what protects against silent FEC
-    // reconstruction with attacker-influenced parity shards.
-    match sha256_file(&final_path) {
-        Ok(digest) => info!(
-            "Received file {:?} (safe: {:?}) size {} SHA-256 {}",
-            rel_path,
-            safe,
-            final_path.metadata().map(|m| m.len()).unwrap_or(0),
-            digest
-        ),
-        Err(e) => warn!(
-            "Failed to compute SHA-256 of {:?} (safe: {:?}): {}",
-            rel_path, safe, e
-        ),
-    }
+    info!(
+        "Received file {:?} (safe: {:?}) size {} SHA-256 {}{}",
+        rel_path,
+        safe,
+        state.file_size,
+        digest,
+        if expected_sha256.is_some() { " (verified)" } else { "" }
+    );
 
     let failed_path = output_dir.join(format!("{}.failed", rel_path));
     if failed_path.exists() {
@@ -1008,7 +1053,13 @@ fn main() {
                     }
                 }
                 PKG_TYPE_END if state_guard.file_path.is_some() => {
-                    finish_file(&mut state_guard, &mut stats_guard, &output_dir_worker);
+                    let expected = end_digest(&packet);
+                    finish_file(
+                        &mut state_guard,
+                        &mut stats_guard,
+                        &output_dir_worker,
+                        expected,
+                    );
                 }
                 PKG_TYPE_UDP if udp_forwarding_enabled => {
                     stats_guard.total_transferred += packet.data.len() as u64;

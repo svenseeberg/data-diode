@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 use log::{error, info, warn};
+use sha2::{Digest, Sha256};
 
 use diode_common::hash::md5_hex;
 use diode_common::logging::init_logger;
@@ -190,15 +191,28 @@ fn send_start_packet(
     send_with_retry(sock, target, &packet, CONTROL_RESEND, cfg)
 }
 
+/// `sha256_hex` is the SHA-256 of every byte that was sent as DATA, as 64
+/// lowercase hex characters. It is split across the two 32-byte hash fields
+/// of the END packet so the receiver can verify the reassembled file end to
+/// end before publishing it.
 fn send_end_packet(
     sock: &UdpSocket,
     target: &SocketAddr,
     full_path: &Path,
     rel_path: &str,
     count: u64,
+    sha256_hex: &str,
     cfg: &SendCfg,
 ) -> std::io::Result<()> {
-    let packet = encode_packet(PKG_TYPE_END, count, EMPTY_HASH, EMPTY_HASH, rel_path.as_bytes());
+    debug_assert_eq!(sha256_hex.len(), 64);
+    debug_assert_ne!(&sha256_hex[..32], EMPTY_HASH);
+    let packet = encode_packet(
+        PKG_TYPE_END,
+        count,
+        &sha256_hex[..32],
+        &sha256_hex[32..],
+        rel_path.as_bytes(),
+    );
     send_with_retry(sock, target, &packet, CONTROL_RESEND, cfg)?;
     fs::remove_file(full_path)?;
     info!("Finished sending file: {}", rel_path);
@@ -308,6 +322,7 @@ fn send_file_chunks(
     let mut reader = BufReader::with_capacity(FILE_READ_BUFFER, file);
     let mut packet_buf: Vec<u8> = Vec::with_capacity(HEADER_SIZE + CHUNK_SIZE);
     let mut batch_payloads: Vec<Vec<u8>> = Vec::with_capacity(BATCH_DATA_CHUNKS);
+    let mut file_hasher = Sha256::new();
 
     loop {
         let mut chunk = vec![0u8; CHUNK_SIZE];
@@ -316,6 +331,7 @@ fn send_file_chunks(
             break;
         }
         chunk.truncate(n);
+        file_hasher.update(&chunk);
         send_data_packet(
             sock,
             target,
@@ -366,7 +382,12 @@ fn send_file_chunks(
         }
     }
 
-    send_end_packet(sock, target, full_path, rel_path, count, cfg)?;
+    let mut sha256_hex = String::with_capacity(64);
+    for byte in file_hasher.finalize().iter() {
+        use std::fmt::Write;
+        let _ = write!(sha256_hex, "{:02x}", byte);
+    }
+    send_end_packet(sock, target, full_path, rel_path, count, &sha256_hex, cfg)?;
     Ok(())
 }
 
