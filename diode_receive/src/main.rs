@@ -1,4 +1,5 @@
 mod clock;
+mod ntp;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -143,6 +144,19 @@ struct Args {
         help = "Set this host's clock from the time beacons of diode_send --send-time. Start as root together with --user."
     )]
     set_clock: bool,
+
+    #[arg(
+        long,
+        help = "Answer NTP requests on this address (e.g. 127.0.0.1:123) with the time from the beacons of diode_send --send-time, for a local ntpd to sync to. Port 123 needs starting as root together with --user. With --set-clock, the helper then only steps offsets of 1 s or more."
+    )]
+    ntp_listen: Option<String>,
+
+    #[arg(
+        long,
+        default_value_t = 600,
+        help = "Seconds after the last time beacon during which --ntp-listen reports the time as synchronized"
+    )]
+    ntp_max_age: u64,
 
     #[arg(
         long,
@@ -990,18 +1004,34 @@ fn main() {
         error!("--set-clock needs to be started as root (together with --user)");
         std::process::exit(1);
     }
-    let mut clock_sync = None;
-    match args.user.as_deref() {
-        Some(name) if is_root => {
-            let user = clock::lookup_user(name);
-            if args.set_clock {
-                clock_sync = Some(clock::spawn_helper());
-            }
-            clock::drop_to(&user);
+    let user = match args.user.as_deref() {
+        Some(name) if is_root => Some(clock::lookup_user(name)),
+        Some(name) => {
+            warn!("Not running as root; ignoring --user {}", name);
+            None
         }
-        Some(name) => warn!("Not running as root; ignoring --user {}", name),
-        None if is_root => warn!("Running as root; pass --user to drop privileges"),
-        None => {}
+        None if is_root => {
+            warn!("Running as root; pass --user to drop privileges");
+            None
+        }
+        None => None,
+    };
+    let mut clock_sync = None;
+    if args.set_clock && user.is_some() {
+        clock_sync = Some(clock::spawn_helper(args.ntp_listen.is_some()));
+    }
+    // The NTP socket is bound after the helper is forked, so the helper does
+    // not inherit it, and before privileges are dropped, since port 123 is
+    // reserved for root.
+    let ntp_sock = args.ntp_listen.as_deref().map(|addr| match UdpSocket::bind(addr) {
+        Ok(s) => s,
+        Err(e) => {
+            error!("Failed to bind NTP socket {} - {}", addr, e);
+            std::process::exit(1);
+        }
+    });
+    if let Some(user) = &user {
+        clock::drop_to(user);
     }
 
     let output_dir = PathBuf::from(&args.directory);
@@ -1032,6 +1062,25 @@ fn main() {
              can set this clock"
         );
     }
+    if ntp_sock.is_some() && !authenticated {
+        warn!(
+            "--ntp-listen without --key-file: any host that can send to the diode link \
+             can set the time served over NTP"
+        );
+    }
+
+    let ntp_time: Option<ntp::SharedTime> = ntp_sock.map(|s| {
+        let shared: ntp::SharedTime = Arc::new(Mutex::new(None));
+        let served = Arc::clone(&shared);
+        let max_age = Duration::from_secs(args.ntp_max_age);
+        info!(
+            "Serving the sender's time over NTP on {}",
+            args.ntp_listen.as_deref().unwrap_or_default()
+        );
+        thread::spawn(move || ntp::serve(s, served, max_age));
+        shared
+    });
+    let mut beacons = clock::BeaconFilter::new();
 
     // Each packet carries the moment it came off the socket, so a TIME
     // beacon can be corrected for the time it waited in the queue.
@@ -1125,11 +1174,21 @@ fn main() {
                 }
             };
             // TIME beacons are handled apart from file transfers and never
-            // touch the transfer state. Without --set-clock they are ignored.
+            // touch the transfer state. Without --set-clock and --ntp-listen
+            // they are ignored.
             if is_time_packet(packet.pkg_type, &packet.data) {
-                if let Some(sync) = clock_sync.as_mut() {
+                if clock_sync.is_some() || ntp_time.is_some() {
                     match decode_time_fields(&packet.path_hash, &packet.data_hash) {
-                        Some(t) => sync.on_beacon(t, arrived),
+                        Some(t) if beacons.accept(t) => {
+                            if let Some(sync) = clock_sync.as_mut() {
+                                sync.on_beacon(t, arrived);
+                            }
+                            if let Some(shared) = &ntp_time {
+                                *shared.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(ntp::TimeRef { sender_time: t, arrived });
+                            }
+                        }
+                        Some(_) => {}
                         None => warn!("Malformed time beacon dropped"),
                     }
                 }

@@ -206,6 +206,54 @@ On Linux, run the receiver unit with `User=root` and add
 `--set-clock --user diode` to `ExecStart` (see the comment in
 `etc/systemd/diode-receive.service`), and disable `systemd-timesyncd`.
 
+### Serving the time to the internal network
+OpenBSD's `ntpd` only serves time once it has synced to a source of its own,
+so it cannot simply redistribute a clock set by `--set-clock`. Instead, the
+receiver can answer NTP requests itself on the loopback address with the
+sender's time, and `ntpd` uses that as its server, disciplines the clock and
+serves the internal network.
+
+1. Set up the sender and receiver as above, then add
+   `--ntp-listen 127.0.0.1:123` to the receiver flags (binding port 123 is why
+   it still has to start as root):
+   ```sh
+   rcctl set diode_receive flags --directory /home/diode/receive --arduino /dev/cuaU0 --key-file /etc/diode.key --set-clock --ntp-listen 127.0.0.1:123 --user diode
+   rcctl restart diode_receive
+   ```
+   With `--ntp-listen`, the clock helper only steps offsets of one second or
+   more (for example right after a reboot, since the Raspberry Pi has no
+   battery-backed clock and `ntpd` only steps in its first seconds after
+   boot); everything smaller is left to `ntpd`.
+1. Configure `/etc/ntpd.conf` on the receiver. `ntpd` must not listen on
+   `127.0.0.1` itself, so give it the internal address explicitly. `trusted`
+   is needed because no HTTPS constraints can be reached:
+   ```
+   listen on 192.168.1.10
+   server 127.0.0.1 trusted
+   ```
+   Then enable it again:
+   ```sh
+   rcctl enable ntpd
+   rcctl restart ntpd
+   ```
+1. Allow NTP from the internal network only, never on the diode interface,
+   in `/etc/pf.conf`:
+   ```
+   pass in on <internal_if> proto udp to port 123
+   ```
+1. Check with `ntpctl -s all`: after the next time packet the peer
+   `127.0.0.1` is valid and the status reads `clock synced, stratum 3`.
+   Clients in the internal network use `server 192.168.1.10` in their own
+   `ntpd.conf`.
+
+If no time packet has arrived for `--ntp-max-age` seconds (default 600,
+i.e. well above the 120 s interval), the receiver reports itself as not
+synchronized, `ntpd` stops following it and, once its own estimate ages
+out, stops serving the internal network.
+
+On Linux, the same works with chrony (`server 127.0.0.1 iburst`) or ntpsec
+instead of OpenBSD's `ntpd`.
+
 ## Updating the diode
 Install the newer package the same way (sender first, then transfer it to the receiver) and restart
 the services:

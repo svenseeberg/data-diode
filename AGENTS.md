@@ -107,8 +107,15 @@ Configuration file `etc/openbsd-mirror.conf` tracks which packages to download v
   `encode_time_packet` in `diode_common/src/proto.rs`). `diode_receive
   --set-clock --user <name>` must start as root: it forks a root helper
   (`diode_receive/src/clock.rs`) before opening anything, then drops to
-  `<name>`. Only beacons with a strictly newer sender time than the last
-  accepted one are passed to the helper. Both sides are off by default.
+  `<name>`. Only beacons that pass `BeaconFilter` (plausible and strictly
+  newer than the last accepted one) are used. `--ntp-listen <addr:port>`
+  (`diode_receive/src/ntp.rs`) answers NTP client requests with the last
+  beacon's time plus monotonic time since it arrived, so a local ntpd can
+  use `server 127.0.0.1 trusted`; replies are unsynchronized (LI=3) once the
+  beacon is older than `--ntp-max-age`. The NTP socket is bound after the
+  helper fork and before the privilege drop. With both flags, the helper
+  only steps offsets >= 1 s and leaves slewing to ntpd. All of this is off
+  by default.
 - **Queues are bounded:** receiver packet queue, receiver UDP-forward queue
   and sender UDP-forward queue drop on overflow; do not switch them back to
   unbounded channels.

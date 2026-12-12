@@ -16,9 +16,15 @@
 //! epoch.
 //!
 //! The main process only forwards beacons whose sender time is newer than
-//! the last one accepted, so packets replayed on the link cannot turn the
-//! clock back while the daemon runs. The first beacon after a restart is
-//! accepted as is.
+//! the last one accepted (see [`BeaconFilter`]), so packets replayed on the
+//! link cannot turn the clock back while the daemon runs. The first beacon
+//! after a restart is accepted as is.
+//!
+//! When the receiver also serves the time to a local ntpd (`--ntp-listen`,
+//! see `ntp.rs`), ntpd slews the clock and the helper only steps offsets of
+//! at least [`STEP_THRESHOLD`]. OpenBSD's ntpd steps only in its first
+//! seconds after boot, before any beacon can have arrived, and slewing away
+//! the offset of a board without a battery-backed clock would take days.
 
 use std::ffi::CString;
 use std::fs::File;
@@ -89,9 +95,10 @@ pub fn drop_to(user: &User) {
 }
 
 /// Fork the privileged clock helper. Must be called as root while the
-/// process is still single-threaded. Returns the main process's handle; the
-/// helper itself never returns from here.
-pub fn spawn_helper() -> ClockSync {
+/// process is still single-threaded. With `step_only` the helper leaves
+/// offsets below [`STEP_THRESHOLD`] alone for ntpd to slew. Returns the main
+/// process's handle; the helper itself never returns from here.
+pub fn spawn_helper(step_only: bool) -> ClockSync {
     let mut fds = [0 as libc::c_int; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         fatal(format!("pipe: {}", std::io::Error::last_os_error()));
@@ -101,23 +108,25 @@ pub fn spawn_helper() -> ClockSync {
         0 => {
             unsafe { libc::close(fds[1]) };
             // SAFETY: fds[0] is a freshly created pipe end owned only here.
-            helper_main(unsafe { File::from_raw_fd(fds[0]) })
+            helper_main(unsafe { File::from_raw_fd(fds[0]) }, step_only)
         }
         pid => {
             unsafe { libc::close(fds[0]) };
-            info!("Clock helper started (pid {})", pid);
+            if step_only {
+                info!("Clock helper started (pid {}), stepping only; ntpd slews", pid);
+            } else {
+                info!("Clock helper started (pid {})", pid);
+            }
             ClockSync {
                 // SAFETY: fds[1] is a freshly created pipe end owned only here.
                 helper: Some(unsafe { File::from_raw_fd(fds[1]) }),
                 helper_pid: pid,
-                last_sender_time: None,
-                last_reject_log: None,
             }
         }
     }
 }
 
-fn helper_main(mut pipe: File) -> ! {
+fn helper_main(mut pipe: File, step_only: bool) -> ! {
     #[cfg(target_os = "openbsd")]
     {
         let promises = CString::new("stdio settime").unwrap();
@@ -134,14 +143,14 @@ fn helper_main(mut pipe: File) -> ! {
         if nanos >= 1_000_000_000 {
             continue;
         }
-        apply(Duration::new(secs, nanos));
+        apply(Duration::new(secs, nanos), step_only);
     }
     std::process::exit(0);
 }
 
 /// Bring the system clock to `target`: step if the offset is at least
-/// [`STEP_THRESHOLD`], otherwise slew.
-fn apply(target: Duration) {
+/// [`STEP_THRESHOLD`], otherwise slew unless `step_only`.
+fn apply(target: Duration, step_only: bool) {
     if target.as_secs() < EARLIEST_PLAUSIBLE_SECS {
         warn!("Ignoring implausible sender time {} s since 1970", target.as_secs());
         return;
@@ -162,6 +171,9 @@ fn apply(target: Duration) {
         }
         return;
     }
+    if step_only {
+        return;
+    }
     // adjtime wants 0 <= tv_usec < 1_000_000 (OpenBSD rejects anything else).
     let offset_us = offset_ns / 1000;
     let tv = libc::timeval {
@@ -173,35 +185,68 @@ fn apply(target: Duration) {
     }
 }
 
-/// The main process's side: vets beacons and passes them to the helper.
-pub struct ClockSync {
-    helper: Option<File>,
-    helper_pid: libc::pid_t,
+/// Decides which TIME beacons are used at all, by the clock helper and the
+/// NTP server alike: only plausible ones that are strictly newer than the
+/// last one accepted.
+pub struct BeaconFilter {
     last_sender_time: Option<Duration>,
     last_reject_log: Option<Instant>,
 }
 
-impl ClockSync {
-    /// Handle a TIME beacon stamped `sender_time` that came off the socket
-    /// at `arrived`.
-    pub fn on_beacon(&mut self, sender_time: Duration, arrived: Instant) {
-        let Some(pipe) = self.helper.as_mut() else {
-            return;
-        };
+impl BeaconFilter {
+    pub fn new() -> Self {
+        Self {
+            last_sender_time: None,
+            last_reject_log: None,
+        }
+    }
+
+    /// Whether the beacon stamped `sender_time` is to be used.
+    pub fn accept(&mut self, sender_time: Duration) -> bool {
+        if sender_time.as_secs() < EARLIEST_PLAUSIBLE_SECS {
+            if self.may_log_reject() {
+                warn!("Ignoring implausible sender time {} s since 1970", sender_time.as_secs());
+            }
+            return false;
+        }
         if let Some(last) = self.last_sender_time {
             if sender_time <= last {
-                if self.last_reject_log.is_none_or(|t| t.elapsed() >= REJECT_LOG_INTERVAL) {
+                if self.may_log_reject() {
                     warn!(
                         "Ignoring time beacon that is not newer than the last one \
                          ({:.3} s older); replayed packet or sender clock set back",
                         (last - sender_time).as_secs_f64()
                     );
-                    self.last_reject_log = Some(Instant::now());
                 }
-                return;
+                return false;
             }
         }
         self.last_sender_time = Some(sender_time);
+        true
+    }
+
+    fn may_log_reject(&mut self) -> bool {
+        if self.last_reject_log.is_some_and(|t| t.elapsed() < REJECT_LOG_INTERVAL) {
+            return false;
+        }
+        self.last_reject_log = Some(Instant::now());
+        true
+    }
+}
+
+/// The main process's side: passes accepted beacons to the helper.
+pub struct ClockSync {
+    helper: Option<File>,
+    helper_pid: libc::pid_t,
+}
+
+impl ClockSync {
+    /// Handle a TIME beacon stamped `sender_time` that came off the socket
+    /// at `arrived` and passed the [`BeaconFilter`].
+    pub fn on_beacon(&mut self, sender_time: Duration, arrived: Instant) {
+        let Some(pipe) = self.helper.as_mut() else {
+            return;
+        };
         // Account for the time the beacon spent queued in this process.
         let target = sender_time + arrived.elapsed();
         let mut msg = [0u8; MSG_LEN];

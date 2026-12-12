@@ -46,8 +46,10 @@ Optionally, the diode can also carry the time, because the internal
 network usually has no NTP server. With `--send-time 120` the sender
 transmits its clock every 120 seconds while it has no file to send, and a
 receiver started with `--set-clock` sets its own clock from it: offsets
-under one second are slewed gradually, larger ones are stepped. Both are
-off by default. See [INSTALL.md](INSTALL.md#optional-set-the-receivers-clock-from-the-sender).
+under one second are slewed gradually, larger ones are stepped. With
+`--ntp-listen 127.0.0.1:123` the receiver also answers NTP requests with the
+sender's time, so a local `ntpd` can sync to it and serve the internal
+network. All of this is off by default. See [INSTALL.md](INSTALL.md#optional-set-the-receivers-clock-from-the-sender).
 
 In a previous version a Serial connection was used. Check out the 
 [`v2.3`](https://github.com/svenseeberg/data-diode/releases/tag/v2.3)
@@ -148,7 +150,10 @@ incoming packet as adversarial by default:
     passed on if their time is newer than the previous one, so replayed
     beacons cannot turn the clock back while the daemon runs; the first
     beacon after a restart is trusted as is. Without `--key-file`, any host
-    that can send to the receiver's port can set its clock.
+    that can send to the receiver's port can set its clock. The NTP socket
+    of `--ntp-listen` is bound as root before the switch, but requests are
+    answered by the unprivileged daemon; only 48-byte client requests get a
+    reply and nothing from them is logged.
 
 The sender-side `diode_send` deletes each file after the END packet has been
 transmitted. If the END is lost (possible: it is retransmitted only 3 times
