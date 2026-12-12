@@ -10,10 +10,14 @@
 # Semantics:
 # - A set of files `<base>_chunk_aa`, `<base>_chunk_ab`, ... is `cat`'ed
 #   into `<base>` in lexicographic order (matches `split`'s emission order).
-# - If a SHA256 manifest exists and contains a line whose 2nd field equals
-#   the merged path, sha256 is recomputed and compared. Chunks are removed
-#   only on a digest match.
+# - Every merged file must be verified against the SHA256 manifest written
+#   by split_files. Both manifest line formats are understood:
+#   `<hash>  <path>` (sha256sum, `sha256 -r`) and `SHA256 (<path>) = <hash>`
+#   (OpenBSD `sha256` default). Chunks are removed only on a digest match.
 # - On mismatch the chunks are kept so the operator can inspect and retry.
+# - A merged file without a manifest entry, a missing manifest, or a missing
+#   python3 is a verification failure: the script exits non-zero rather than
+#   reporting unverified files as done.
 
 set -u
 
@@ -49,22 +53,45 @@ find "$DIR" -type f -name '*_chunk_aa' \
     ' _ {} +
 
 # Step 2: verify-and-clean via a single python invocation.
-if [ "$HAVE_MANIFEST" -eq 1 ] && command -v python3 >/dev/null 2>&1; then
-    python3 -c '
-import hashlib, os, sys
+if [ -z "$(find "$DIR" -type f -name '*_chunk_aa' | head -n 1)" ]; then
+    echo "done: $DIR (nothing to merge)"
+    exit 0
+fi
+if [ "$HAVE_MANIFEST" -ne 1 ]; then
+    echo "merge_files: no manifest at $MANIFEST; merged files are NOT verified" >&2
+    exit 1
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "merge_files: python3 not found; merged files are NOT verified" >&2
+    exit 1
+fi
+python3 -c '
+import hashlib, os, re, sys
 
 d   = sys.argv[1]
 man = sys.argv[2]
 
-# Parse the manifest. POSIX sha256 format: "<hash>  <path>".
+# Parse the manifest. Two line formats are accepted:
+#   "<hash>  <path>"           sha256sum, and OpenBSD "sha256 -r"
+#   "SHA256 (<path>) = <hash>" OpenBSD "sha256" default
+bsd_line = re.compile(r"^SHA256 \((.*)\) = ([0-9a-fA-F]{64})$")
+hex_digest = re.compile(r"^[0-9a-fA-F]{64}$")
 expected = {}
 with open(man, "r", encoding="utf-8", errors="replace") as f:
     for line in f:
         line = line.strip()
-        parts = line.split(None, 1)
-        if len(parts) < 2:
+        if not line:
             continue
-        digest, path = parts[0], parts[1].strip()
+        m = bsd_line.match(line)
+        if m:
+            path, digest = m.group(1), m.group(2)
+        else:
+            parts = line.split(None, 1)
+            if len(parts) < 2 or not hex_digest.match(parts[0]):
+                print("WARN unparseable manifest line: %r" % line)
+                continue
+            digest, path = parts[0], parts[1].strip()
+        digest = digest.lower()
         expected[path] = digest
         expected[os.path.basename(path)] = digest
 
@@ -100,10 +127,12 @@ for aa in roots:
     try:
         actual = sha256(base)
     except OSError as e:
-        print("SKIP %s: cannot read %s: %s" % (name, base, e))
+        print("FAIL %s: cannot read %s: %s" % (name, base, e))
+        fail = True
         continue
     if exp is None:
-        print("INFO %s: no manifest entry; chunks retained" % name)
+        print("FAIL %s: no manifest entry, not verified; chunks retained" % name)
+        fail = True
         continue
     if actual == exp:
         print("OK   %s" % name)
@@ -120,8 +149,9 @@ for aa in roots:
         fail = True
 sys.exit(1 if fail else 0)
 ' "$DIR" "$MANIFEST"
-    ST=$?
-    [ "$ST" -ne 0 ] && echo "merge_files: verification failures; see above" >&2
+ST=$?
+if [ "$ST" -ne 0 ]; then
+    echo "merge_files: verification failures; see above" >&2
     exit "$ST"
 fi
 

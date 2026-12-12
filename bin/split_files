@@ -30,14 +30,17 @@ fi
 MANIFEST=$DIR/SHA256
 
 # Pick a SHA-256 command. OpenBSD ships `sha256`; Linux/GNU coreutils ships
-# `sha256sum` (no bare `sha256`). Both emit the same POSIX
-# "two-space <hex>  <path>" line format, so the manifest is portable.
-# `sha256sum` needs `--` before its file list so a path like `-foo` is not
-# parsed as an option. If neither is present we fail before writing anything.
+# `sha256sum` (no bare `sha256`). Their default output differs: `sha256`
+# prints the BSD form `SHA256 (<path>) = <hex>`, `sha256sum` prints
+# `<hex>  <path>`. We pass `-r` to `sha256` so both write `<hex> <path>`
+# lines and the manifest is the same on either platform (merge_files
+# accepts both forms regardless). `sha256sum` needs `--` before its file
+# list so a path like `-foo` is not parsed as an option. If neither is
+# present we fail before writing anything.
 SHA256_CMD=
 if command -v sha256 >/dev/null 2>&1; then
     SHA256_CMD="sha256"
-    SHA256_OPTS=""
+    SHA256_OPTS="-r"
 elif command -v sha256sum >/dev/null 2>&1; then
     SHA256_CMD="sha256sum"
     SHA256_OPTS="--"
