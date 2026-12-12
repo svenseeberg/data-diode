@@ -134,7 +134,11 @@ def get_pkg_version(package, pkg_filename):
     """
     Extract version from filename
     """
-    return re.search(r"({}-)([0-9\.plv\-]*(rc[0-9]+)?[0-9\.plv\-]*)(\.tgz)$".format(package), pkg_filename).group(2)
+    stem = pkg_filename[:-len(".tgz")] if pkg_filename.endswith(".tgz") else pkg_filename
+    prefix = f"{package}-"
+    if not stem.lower().startswith(prefix.lower()):
+        raise ValueError(f"Could not extract version of package {package} from {pkg_filename}")
+    return stem[len(prefix):]
 
 def get_pkg_download_path(avl_pkgs, avl_pkgs_stbl, package, version=None):
     """
