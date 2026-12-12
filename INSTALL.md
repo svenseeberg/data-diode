@@ -64,7 +64,7 @@
 The diode is installed from the OpenBSD package attached to each
 [release](https://github.com/svenseeberg/data-diode/releases). Pick the
 package matching the OpenBSD release on your Pis (`uname -r`), e.g.
-`diode-4.1.0-openbsd80.tgz` for OpenBSD 8.0. The same package contains both
+`diode-4.2.0-openbsd80.tgz` for OpenBSD 8.0. The same package contains both
 the sender and the receiver.
 
 Set up the sender first: it has internet access and is used to download the
@@ -77,7 +77,7 @@ package for the receiver.
    ```
 1. Install the package:
    ```sh
-   V=4.1.0
+   V=4.2.0
    R=$(uname -r | tr -d .)
    pkg_add -D unsigned \
        https://github.com/svenseeberg/data-diode/releases/download/v$V/diode-$V-openbsd$R.tgz
@@ -110,7 +110,7 @@ package for the receiver.
    running diode, or with a USB drive. Keep the file name unchanged, `pkg_add` requires it to match
    the package name. Then install it:
    ```sh
-   pkg_add -D unsigned ./diode-4.1.0-openbsd80.tgz
+   pkg_add -D unsigned ./diode-4.2.0-openbsd80.tgz
    ```
 1. Create the directory to which the received files are written:
    ```sh
@@ -173,6 +173,38 @@ the receiver. Example for `/etc/pf.conf` (adjust interface and port, then
 ```
 block in quick on ! axen0 proto udp to port 5005
 ```
+
+## Optional: set the receiver's clock from the sender
+The internal network has no NTP server, so the receiver's clock drifts. The
+sender (which gets its time from NTP on the online network) can send its
+clock through the diode every couple of minutes while it is not sending
+files, and the receiver can set its clock from it. Both are off by default.
+Set up the key from the previous section first: without it, any host that
+can reach the receiver's port can set its clock.
+
+1. On the sender, add `--send-time 120` (seconds between time packets):
+   ```sh
+   rcctl set diode_send flags --directory /home/diode/send --key-file /etc/diode.key --send-time 120
+   rcctl restart diode_send
+   ```
+1. On the receiver, setting the clock needs root. Start the daemon as root
+   with `--set-clock --user diode`: it immediately forks a small helper that
+   keeps root only to set the time, and continues as `diode` itself. Disable
+   `ntpd` there, since it has no reachable server anyway:
+   ```sh
+   rcctl stop ntpd
+   rcctl disable ntpd
+   rcctl set diode_receive user root
+   rcctl set diode_receive flags --directory /home/diode/receive --arduino /dev/cuaU0 --key-file /etc/diode.key --set-clock --user diode
+   rcctl restart diode_receive
+   ```
+1. The receiver logs `Clock helper started` and `Running as user diode`,
+   and `Clock stepped by ... s` whenever it corrects more than one second.
+   Smaller differences are slewed gradually without a log line.
+
+On Linux, run the receiver unit with `User=root` and add
+`--set-clock --user diode` to `ExecStart` (see the comment in
+`etc/systemd/diode-receive.service`), and disable `systemd-timesyncd`.
 
 ## Updating the diode
 Install the newer package the same way (sender first, then transfer it to the receiver) and restart

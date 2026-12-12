@@ -42,6 +42,13 @@ listen for incoming UDP packets on a specified port. The receiver
 can be configured to forward these UDP packets to a specified IP
 address and port in the internal network.
 
+Optionally, the diode can also carry the time, because the internal
+network usually has no NTP server. With `--send-time 120` the sender
+transmits its clock every 120 seconds while it has no file to send, and a
+receiver started with `--set-clock` sets its own clock from it: offsets
+under one second are slewed gradually, larger ones are stepped. Both are
+off by default. See [INSTALL.md](INSTALL.md#optional-set-the-receivers-clock-from-the-sender).
+
 In a previous version a Serial connection was used. Check out the 
 [`v2.3`](https://github.com/svenseeberg/data-diode/releases/tag/v2.3)
 tag for the Serial version.
@@ -133,6 +140,15 @@ incoming packet as adversarial by default:
    queues at most 16384 packets between its socket thread and the worker;
    the sender queues at most 512 datagrams for UDP forwarding. Overflow is
    dropped (and logged) instead of exhausting memory.
+10. **Privilege separation for `--set-clock`.** Setting the clock needs
+    root, so the receiver is then started as root. Before it opens any file
+    or socket it forks a helper that keeps root and only reads 12-byte
+    target times from a pipe (pledged to `stdio settime` on OpenBSD), and
+    the daemon itself switches to `--user` for good. Beacons are only
+    passed on if their time is newer than the previous one, so replayed
+    beacons cannot turn the clock back while the daemon runs; the first
+    beacon after a restart is trusted as is. Without `--key-file`, any host
+    that can send to the receiver's port can set its clock.
 
 The sender-side `diode_send` deletes each file after the END packet has been
 transmitted. If the END is lost (possible: it is retransmitted only 3 times
@@ -192,14 +208,14 @@ sender and `--udp-target-port`/`--udp-target-ip` on the receiver.
 The recommended way to install the diode is the OpenBSD package attached to
 each [release](https://github.com/svenseeberg/data-diode/releases). There is
 one package per supported OpenBSD release on arm64, named
-`diode-<version>-openbsd<release>.tgz` (e.g. `diode-4.1.0-openbsd80.tgz` for
+`diode-<version>-openbsd<release>.tgz` (e.g. `diode-4.2.0-openbsd80.tgz` for
 OpenBSD 8.0). Each package contains `diode_send`, `diode_receive` (with
 Arduino LCD support) and the matching `rc.d` scripts.
 
 On a machine with internet access (the sender), install it directly:
 
 ```sh
-V=4.1.0                        # release to install
+V=4.2.0                        # release to install
 R=$(uname -r | tr -d .)        # e.g. 80 for OpenBSD 8.0
 pkg_add -D unsigned \
     https://github.com/svenseeberg/data-diode/releases/download/v$V/diode-$V-openbsd$R.tgz
@@ -210,7 +226,7 @@ online machine), transfer it, and install the local file. Do not rename the
 file: `pkg_add` requires the file name to match the package name.
 
 ```sh
-pkg_add -D unsigned ./diode-4.1.0-openbsd80.tgz
+pkg_add -D unsigned ./diode-4.2.0-openbsd80.tgz
 ```
 
 The packages are unsigned, hence `-D unsigned`. Updating works the same way

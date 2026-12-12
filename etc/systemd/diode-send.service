@@ -11,7 +11,8 @@ Restart=on-failure
 RestartSec=2
 # To forward UDP arriving on 127.0.0.1:9001 through the diode add
 # `--udp-port 9001 --udp-host 127.0.0.1` to ExecStart. To tune pacing
-# add `--target-bitrate-mbps 90`.
+# add `--target-bitrate-mbps 90`. To send this host's clock to the
+# receiver every 120 s while idle add `--send-time 120`.
 LimitNOFILE=65536
 NoNewPrivileges=true
 ProtectSystem=strict

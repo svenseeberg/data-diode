@@ -20,7 +20,7 @@ use diode_common::logging::init_logger;
 use diode_common::proto::{
     BATCH_DATA_CHUNKS, BATCH_PARITY_CHUNKS, CHUNK_SIZE, EMPTY_HASH, HEADER_SIZE, PKG_TYPE_DATA,
     PKG_TYPE_END, PKG_TYPE_PARITY, PKG_TYPE_START, PKG_TYPE_UDP, SHARD_SIZE, encode_packet,
-    encode_packet_into, encode_parity_field,
+    encode_packet_into, encode_parity_field, encode_time_packet,
 };
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
@@ -143,6 +143,14 @@ struct Args {
         help = "File with the pre-shared key. When set, every packet is encrypted and carries an HMAC."
     )]
     key_file: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        value_parser = clap::value_parser!(u64).range(1..),
+        help = "Send this host's clock through the diode every SECONDS while no file is being sent (e.g. 120). Off unless given."
+    )]
+    send_time: Option<u64>,
 }
 
 thread_local! {
@@ -461,9 +469,11 @@ fn walk_files(dir: &Path, results: &mut Vec<PathBuf>) {
     }
 }
 
-fn send_files(sock: &UdpSocket, target: &SocketAddr, source_dir: &Path, cfg: &SendCfg) {
+/// Returns whether the scan found any file to send.
+fn send_files(sock: &UdpSocket, target: &SocketAddr, source_dir: &Path, cfg: &SendCfg) -> bool {
     let mut files = Vec::new();
     walk_files(source_dir, &mut files);
+    let found = !files.is_empty();
     for full_path in files {
         let rel_path = match full_path.strip_prefix(source_dir) {
             Ok(p) => p,
@@ -478,6 +488,22 @@ fn send_files(sock: &UdpSocket, target: &SocketAddr, source_dir: &Path, cfg: &Se
                 error!("Failed sending {}: {}", rel_path_str, e);
             }
         }
+    }
+    found
+}
+
+/// Send one TIME beacon stamped with the current wall clock. Sent once, not
+/// [`CONTROL_RESEND`] times: a lost beacon is simply replaced by the next.
+fn send_time_beacon(sock: &UdpSocket, target: &SocketAddr, cfg: &SendCfg) {
+    let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d,
+        Err(e) => {
+            error!("System clock is before 1970, not sending time: {}", e);
+            return;
+        }
+    };
+    if let Err(e) = send_to_blocking(sock, target, &encode_time_packet(now), cfg) {
+        error!("Failed to send time beacon: {}", e);
     }
 }
 
@@ -659,9 +685,21 @@ fn main() {
         spawn_udp_forwarder(&args, fwd_sock, target, cfg.clone());
     }
 
+    let time_interval = args.send_time.map(Duration::from_secs);
+    if let Some(secs) = args.send_time {
+        info!("Sending time beacon every {} s while idle", secs);
+    }
+    let mut last_beacon: Option<Instant> = None;
+
     info!("Watching for new files in: {}", source_dir.display());
     loop {
-        send_files(&sock, &target, &source_dir, &cfg);
+        let busy = send_files(&sock, &target, &source_dir, &cfg);
+        let beacon_due = time_interval
+            .is_some_and(|interval| last_beacon.is_none_or(|t| t.elapsed() >= interval));
+        if !busy && beacon_due {
+            send_time_beacon(&sock, &target, &cfg);
+            last_beacon = Some(Instant::now());
+        }
         thread::sleep(SCAN_INTERVAL);
     }
 }

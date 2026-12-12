@@ -33,6 +33,43 @@ pub const PKG_TYPE_UDP: u8 = 4;
 /// Sentinel value used wherever a hash field is unused.
 pub const EMPTY_HASH: &str = "00000000000000000000000000000000";
 
+/// A TIME beacon carries the sender's wall clock so the receiver, which has
+/// no NTP on the internal network, can follow it. The single type digit has
+/// no free value (`5..=9` mark sealed packets), so a beacon is an END packet
+/// with an empty payload; a real END always carries the non-empty file path.
+/// The seconds and nanoseconds since the Unix epoch fill the two hash fields
+/// as 32 zero-padded decimal digits each, and the count field is 0.
+///
+/// A receiver that predates beacons ignores them while idle. While it still
+/// holds an unfinished transfer, the fields fail its SHA-256 comparison, so
+/// that (already broken) transfer is failed, as the next START would anyway.
+pub fn encode_time_packet(since_epoch: std::time::Duration) -> Vec<u8> {
+    encode_packet(
+        PKG_TYPE_END,
+        0,
+        &format!("{:032}", since_epoch.as_secs()),
+        &format!("{:032}", since_epoch.subsec_nanos()),
+        &[],
+    )
+}
+
+/// Whether a decoded END packet is a TIME beacon (see [`encode_time_packet`]).
+pub fn is_time_packet(pkg_type: u8, payload: &[u8]) -> bool {
+    pkg_type == PKG_TYPE_END && payload.is_empty()
+}
+
+/// Read the sender's time out of the two hash fields of a TIME beacon.
+/// `None` if either field is not a decimal number or the nanoseconds are out
+/// of range.
+pub fn decode_time_fields(secs: &[u8], nanos: &[u8]) -> Option<std::time::Duration> {
+    let secs = std::str::from_utf8(secs).ok()?.parse::<u64>().ok()?;
+    let nanos = std::str::from_utf8(nanos).ok()?.parse::<u32>().ok()?;
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    Some(std::time::Duration::new(secs, nanos))
+}
+
 /// Encode a packet into the supplied buffer, replacing its current contents.
 /// `count_or_filesize` is zero-padded to 10 ASCII digits. Hash fields must
 /// each be exactly 32 bytes (typically MD5 hex strings or `EMPTY_HASH`).
@@ -138,4 +175,36 @@ pub fn is_safe_rel_path(rel_path: &str) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn time_packet_roundtrips() {
+        let t = Duration::new(1_797_000_123, 456_789_012);
+        let pkt = encode_time_packet(t);
+        assert_eq!(pkt.len(), HEADER_SIZE);
+        assert_eq!(pkt[0], b'0' + PKG_TYPE_END);
+        assert!(is_time_packet(PKG_TYPE_END, &pkt[HEADER_SIZE..]));
+        assert_eq!(decode_time_fields(&pkt[11..43], &pkt[43..75]), Some(t));
+    }
+
+    #[test]
+    fn real_end_is_not_a_time_packet() {
+        assert!(!is_time_packet(PKG_TYPE_END, b"some/file"));
+        assert!(!is_time_packet(PKG_TYPE_START, b""));
+    }
+
+    #[test]
+    fn rejects_bad_time_fields() {
+        let secs = format!("{:032}", 1u64);
+        assert!(decode_time_fields(secs.as_bytes(), format!("{:032}", 1_000_000_000u64).as_bytes()).is_none());
+        assert!(decode_time_fields(b"0000000000000000000000000000000x", secs.as_bytes()).is_none());
+        // A SHA-256 hex digest (a real END) is not a valid time.
+        let hex = b"e3b0c44298fc1c149afbf4c8996fb924";
+        assert!(decode_time_fields(hex, hex).is_none());
+    }
 }

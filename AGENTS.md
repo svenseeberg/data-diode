@@ -101,6 +101,14 @@ Configuration file `etc/openbsd-mirror.conf` tracks which packages to download v
   without a key drops sealed packets. A configured but unusable key file is
   fatal. Every packet must be sealed with a fresh IV: never resend a sealed
   buffer, always go through `send_to_blocking`.
+- **Time beacons (optional):** `diode_send --send-time <secs>` sends its
+  clock while no file was found in the last scan. On the wire a beacon is an
+  END packet with an empty payload (no free type digit; see
+  `encode_time_packet` in `diode_common/src/proto.rs`). `diode_receive
+  --set-clock --user <name>` must start as root: it forks a root helper
+  (`diode_receive/src/clock.rs`) before opening anything, then drops to
+  `<name>`. Only beacons with a strictly newer sender time than the last
+  accepted one are passed to the helper. Both sides are off by default.
 - **Queues are bounded:** receiver packet queue, receiver UDP-forward queue
   and sender UDP-forward queue drop on overflow; do not switch them back to
   unbounded channels.

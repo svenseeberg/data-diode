@@ -1,3 +1,5 @@
+mod clock;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
@@ -19,7 +21,7 @@ use diode_common::logging::init_logger;
 use diode_common::proto::{
     BATCH_DATA_CHUNKS, BATCH_PARITY_CHUNKS, CHUNK_SIZE, HEADER_SIZE, PKG_TYPE_DATA, PKG_TYPE_END,
     PKG_TYPE_PARITY, PKG_TYPE_START, PKG_TYPE_UDP, SHARD_SIZE, UDP_MAX_FORWARD_BYTES,
-    decode_parity_field, is_safe_rel_path,
+    decode_parity_field, decode_time_fields, is_safe_rel_path, is_time_packet,
 };
 
 /// Strip non-printable and C0/C1 control bytes before a string originating
@@ -134,6 +136,19 @@ struct Args {
         help = "File with the pre-shared key. When set, packets are decrypted and those without a valid HMAC are dropped."
     )]
     key_file: Option<PathBuf>,
+
+    #[arg(
+        long,
+        requires = "user",
+        help = "Set this host's clock from the time beacons of diode_send --send-time. Start as root together with --user."
+    )]
+    set_clock: bool,
+
+    #[arg(
+        long,
+        help = "When started as root, switch to this account before reading the network (e.g. diode)"
+    )]
+    user: Option<String>,
 }
 
 #[derive(Clone)]
@@ -968,6 +983,27 @@ fn main() {
     let args = Args::parse();
     init_logger();
 
+    // Privileges are sorted out first, while the process is single-threaded
+    // and before any file or socket is opened.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    if args.set_clock && !is_root {
+        error!("--set-clock needs to be started as root (together with --user)");
+        std::process::exit(1);
+    }
+    let mut clock_sync = None;
+    match args.user.as_deref() {
+        Some(name) if is_root => {
+            let user = clock::lookup_user(name);
+            if args.set_clock {
+                clock_sync = Some(clock::spawn_helper());
+            }
+            clock::drop_to(&user);
+        }
+        Some(name) => warn!("Not running as root; ignoring --user {}", name),
+        None if is_root => warn!("Running as root; pass --user to drop privileges"),
+        None => {}
+    }
+
     let output_dir = PathBuf::from(&args.directory);
     if let Err(e) = fs::create_dir_all(&output_dir) {
         error!("Failed to create directory {}: {}", output_dir.display(), e);
@@ -990,8 +1026,16 @@ fn main() {
     let auth: Option<Arc<PacketAuth>> = load_auth(args.key_file.as_deref());
     let authenticated = auth.is_some();
     debug_assert!(HEADER_SIZE + SHARD_SIZE + SEAL_OVERHEAD <= MAX_WIRE_PACKET);
+    if clock_sync.is_some() && !authenticated {
+        warn!(
+            "--set-clock without --key-file: any host that can send to the diode link \
+             can set this clock"
+        );
+    }
 
-    let (pkt_tx, pkt_rx) = mpsc::sync_channel::<Vec<u8>>(PACKET_QUEUE_LEN);
+    // Each packet carries the moment it came off the socket, so a TIME
+    // beacon can be corrected for the time it waited in the queue.
+    let (pkt_tx, pkt_rx) = mpsc::sync_channel::<(Vec<u8>, Instant)>(PACKET_QUEUE_LEN);
     let (udp_tx, udp_rx) = mpsc::sync_channel::<Packet>(UDP_QUEUE_LEN);
 
     let listen_sock = sock.try_clone().expect("clone socket");
@@ -1023,7 +1067,7 @@ fn main() {
                         }
                     };
                     if let Some(body) = body {
-                        match pkt_tx.try_send(body.to_vec()) {
+                        match pkt_tx.try_send((body.to_vec(), Instant::now())) {
                             Ok(()) => {}
                             Err(mpsc::TrySendError::Full(_)) => drops.queue_full += 1,
                             Err(mpsc::TrySendError::Disconnected(_)) => break,
@@ -1072,7 +1116,7 @@ fn main() {
     let display_worker = Arc::clone(&display);
 
     let worker = thread::spawn(move || {
-        while let Ok(raw) = pkt_rx.recv() {
+        while let Ok((raw, arrived)) = pkt_rx.recv() {
             let packet = match decode_packet(&raw) {
                 Some(p) => p,
                 None => {
@@ -1080,6 +1124,17 @@ fn main() {
                     continue;
                 }
             };
+            // TIME beacons are handled apart from file transfers and never
+            // touch the transfer state. Without --set-clock they are ignored.
+            if is_time_packet(packet.pkg_type, &packet.data) {
+                if let Some(sync) = clock_sync.as_mut() {
+                    match decode_time_fields(&packet.path_hash, &packet.data_hash) {
+                        Some(t) => sync.on_beacon(t, arrived),
+                        None => warn!("Malformed time beacon dropped"),
+                    }
+                }
+                continue;
+            }
             let pkt_type = packet.pkg_type;
             let count = packet.count;
             // Poisoned-lock recovery (see below in the match).
