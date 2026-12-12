@@ -8,7 +8,8 @@
 //! opens anything else, forks a helper that keeps root and does exactly one
 //! thing: read target times from a pipe and set the clock. The main process
 //! then switches to the `--user` account for the rest of its life. On
-//! OpenBSD the helper is also pledged to `stdio settime`.
+//! OpenBSD the helper is also pledged to `stdio settime`, which allows only
+//! settimeofday(2) and adjtime(2) for this, not clock_settime(2).
 //!
 //! Pipe message: the time the clock should show right now, as 8 bytes of
 //! big-endian seconds and 4 bytes of big-endian nanoseconds since the Unix
@@ -148,11 +149,13 @@ fn apply(target: Duration) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let offset_ns = target.as_nanos() as i128 - now.as_nanos() as i128;
     if offset_ns.unsigned_abs() >= STEP_THRESHOLD.as_nanos() {
-        let ts = libc::timespec {
+        // settimeofday rather than clock_settime: OpenBSD's "settime" pledge
+        // only covers settimeofday, adjtime and adjfreq.
+        let tv = libc::timeval {
             tv_sec: target.as_secs() as libc::time_t,
-            tv_nsec: target.subsec_nanos() as _,
+            tv_usec: target.subsec_micros() as libc::suseconds_t,
         };
-        if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } != 0 {
+        if unsafe { libc::settimeofday(&tv, std::ptr::null()) } != 0 {
             error!("Setting the clock failed: {}", std::io::Error::last_os_error());
         } else {
             info!("Clock stepped by {:+.3} s to the sender's time", offset_ns as f64 / 1e9);
@@ -205,9 +208,17 @@ impl ClockSync {
         msg[..8].copy_from_slice(&target.as_secs().to_be_bytes());
         msg[8..].copy_from_slice(&target.subsec_nanos().to_be_bytes());
         if let Err(e) = pipe.write_all(&msg) {
-            error!("Clock helper is gone ({}); the clock will no longer be set", e);
             self.helper = None;
-            unsafe { libc::waitpid(self.helper_pid, std::ptr::null_mut(), libc::WNOHANG) };
+            let mut status: libc::c_int = 0;
+            let reaped = unsafe { libc::waitpid(self.helper_pid, &mut status, libc::WNOHANG) };
+            let how = if reaped == self.helper_pid && libc::WIFSIGNALED(status) {
+                format!("killed by signal {}", libc::WTERMSIG(status))
+            } else if reaped == self.helper_pid && libc::WIFEXITED(status) {
+                format!("exited with status {}", libc::WEXITSTATUS(status))
+            } else {
+                e.to_string()
+            };
+            error!("Clock helper is gone ({}); the clock will no longer be set", how);
         }
     }
 }
