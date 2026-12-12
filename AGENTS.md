@@ -92,6 +92,18 @@ Configuration file `etc/openbsd-mirror.conf` tracks which packages to download v
   (older sender) is accepted with a warning. (`bin/merge_files` performs
   a SHA-256 verification step against the manifest produced by
   `bin/split_files`.)
+- **Packet encryption and authentication (optional):** `--key-file` on both
+  daemons enables AES-256-CTR plus a 16-byte HMAC-SHA256 tag on every packet
+  (`diode_common/src/auth.rs`, layout documented at the top of that file).
+  Sealed packets have their type digit raised by 5 (`0..=4` becomes `5..=9`)
+  and are 32 bytes longer. A receiver with a key drops unsealed or wrongly
+  tagged packets on the socket thread and skips the per-chunk MD5; a receiver
+  without a key drops sealed packets. A configured but unusable key file is
+  fatal. Every packet must be sealed with a fresh IV: never resend a sealed
+  buffer, always go through `send_to_blocking`.
+- **Queues are bounded:** receiver packet queue, receiver UDP-forward queue
+  and sender UDP-forward queue drop on overflow; do not switch them back to
+  unbounded channels.
 - **Logging:** Dual console + syslog output. Strings that come from remote
   START payloads are run through `log_safe()` before being interpolated
   into a `log::!` macro — do not bypass that guard.

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::fs;
 use std::io::{BufReader, Read};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
@@ -13,6 +14,7 @@ use clap::Parser;
 use log::{error, info, warn};
 use sha2::{Digest, Sha256};
 
+use diode_common::auth::{PacketAuth, load_auth};
 use diode_common::hash::md5_hex;
 use diode_common::logging::init_logger;
 use diode_common::proto::{
@@ -88,7 +90,14 @@ impl Pacer {
 struct SendCfg {
     pacer: Arc<Pacer>,
     max_backoff: Duration,
+    /// Pre-shared key; when set every outgoing packet is encrypted and tagged.
+    auth: Option<Arc<PacketAuth>>,
 }
+
+/// Datagrams queued between the UDP listener and the forwarder. Forwarding
+/// shares the paced diode link with file transfers, so input can outrun it;
+/// beyond this many waiting datagrams new ones are dropped.
+const UDP_QUEUE_LEN: usize = 512;
 
 #[derive(Parser, Debug, Clone)]
 #[command(about = "Send files through unidirectional serial device")]
@@ -128,9 +137,37 @@ struct Args {
         help = "Requested SO_SNDBUF size in bytes (best-effort, capped by kernel)"
     )]
     sndbuf: i32,
+
+    #[arg(
+        long,
+        help = "File with the pre-shared key. When set, every packet is encrypted and carries an HMAC."
+    )]
+    key_file: Option<PathBuf>,
 }
 
+thread_local! {
+    /// Scratch buffer for the encrypted form of the packet being sent.
+    static SEAL_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Send one packet, encrypted and tagged when a key is configured. Each call
+/// seals afresh, so a retransmitted packet never reuses an IV.
 fn send_to_blocking(
+    sock: &UdpSocket,
+    target: &SocketAddr,
+    packet: &[u8],
+    cfg: &SendCfg,
+) -> std::io::Result<()> {
+    let Some(auth) = &cfg.auth else {
+        return send_raw_blocking(sock, target, packet, cfg);
+    };
+    SEAL_BUF.with_borrow_mut(|sealed| {
+        auth.seal_into(packet, sealed);
+        send_raw_blocking(sock, target, sealed, cfg)
+    })
+}
+
+fn send_raw_blocking(
     sock: &UdpSocket,
     target: &SocketAddr,
     packet: &[u8],
@@ -447,7 +484,7 @@ fn send_files(sock: &UdpSocket, target: &SocketAddr, source_dir: &Path, cfg: &Se
 fn spawn_udp_forwarder(args: &Args, sock: UdpSocket, target: SocketAddr, cfg: SendCfg) {
     let host = args.udp_host.clone();
     let port = args.udp_port.expect("udp_port must be set");
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(UDP_QUEUE_LEN);
 
     thread::spawn(move || {
         let listen = match UdpSocket::bind((host.as_str(), port)) {
@@ -459,12 +496,26 @@ fn spawn_udp_forwarder(args: &Args, sock: UdpSocket, target: SocketAddr, cfg: Se
         };
         info!("Forwarding UDP packets arriving at {}:{}", host, port);
         let mut buf = vec![0u8; 65535];
+        let mut dropped: u64 = 0;
+        let mut last_report: Option<Instant> = None;
         loop {
             match listen.recv_from(&mut buf) {
                 Ok((n, _)) => {
-                    let data = buf[..n].to_vec();
-                    if tx.send(data).is_err() {
-                        break;
+                    match tx.try_send(buf[..n].to_vec()) {
+                        Ok(()) => {}
+                        Err(mpsc::TrySendError::Full(_)) => dropped += 1,
+                        Err(mpsc::TrySendError::Disconnected(_)) => break,
+                    }
+                    if dropped > 0
+                        && last_report.is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+                    {
+                        warn!(
+                            "UDP forward queue full: dropped {} datagram(s) arriving faster \
+                             than the diode link can carry them",
+                            dropped
+                        );
+                        dropped = 0;
+                        last_report = Some(Instant::now());
                     }
                 }
                 Err(e) => {
@@ -585,6 +636,7 @@ fn main() {
     let cfg = SendCfg {
         pacer,
         max_backoff: Duration::from_millis(args.enobufs_max_backoff_ms),
+        auth: load_auth(args.key_file.as_deref()),
     };
 
     let target_str = format!("{}:{}", args.target_subnet, args.target_port);

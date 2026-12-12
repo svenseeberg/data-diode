@@ -10,4 +10,8 @@ path = "src/lib.rs"
 [dependencies]
 log = "0.4"
 md-5 = "0.10"
+hmac = "0.12"
+aes = "0.8"
+ctr = "0.9"
+sha2 = "0.10"
 syslog = "7"

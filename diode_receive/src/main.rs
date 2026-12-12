@@ -13,6 +13,7 @@ use clap::Parser;
 use log::{error, info, warn};
 use sha2::{Digest, Sha256};
 
+use diode_common::auth::{PacketAuth, SEAL_OVERHEAD, is_sealed, load_auth};
 use diode_common::hash::md5_hex;
 use diode_common::logging::init_logger;
 use diode_common::proto::{
@@ -42,6 +43,64 @@ fn log_safe(s: &str) -> String {
 /// far less (~1 MB per batch); this only fires if something is wrong.
 const BUFFER_BYTE_LIMIT: usize = 8 * 1024 * 1024;
 
+/// Largest datagram accepted off the wire. Legitimate packets are at most
+/// `HEADER_SIZE + SHARD_SIZE + SEAL_OVERHEAD` bytes (START carries a path instead,
+/// which has to fit in one unfragmented datagram anyway). Anything bigger is
+/// dropped before it is queued, which also bounds the memory per queue slot.
+const MAX_WIRE_PACKET: usize = 2048;
+
+/// Packets queued between the socket thread and the worker. When the worker
+/// falls behind, further packets are dropped (and recovered by FEC like any
+/// other loss) instead of growing the queue without limit.
+const PACKET_QUEUE_LEN: usize = 16 * 1024;
+
+/// Reassembly fragments queued for the UDP forwarder thread.
+const UDP_QUEUE_LEN: usize = 1024;
+
+/// Minimum time between two "packets dropped" log lines.
+const DROP_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Counts packets the socket thread refused and reports them at most once
+/// per [`DROP_LOG_INTERVAL`], so a flood cannot also flood the log.
+struct DropLog {
+    bad_tag: u64,
+    no_key: u64,
+    oversize: u64,
+    queue_full: u64,
+    last_report: Option<Instant>,
+}
+
+impl DropLog {
+    fn new() -> Self {
+        Self {
+            bad_tag: 0,
+            no_key: 0,
+            oversize: 0,
+            queue_full: 0,
+            last_report: None,
+        }
+    }
+
+    fn report(&mut self) {
+        if self.bad_tag + self.no_key + self.oversize + self.queue_full == 0 {
+            return;
+        }
+        if self.last_report.is_some_and(|t| t.elapsed() < DROP_LOG_INTERVAL) {
+            return;
+        }
+        warn!(
+            "Dropped packets: {} failed authentication, {} encrypted but no --key-file \
+             set here, {} oversized, {} queue full",
+            self.bad_tag, self.no_key, self.oversize, self.queue_full
+        );
+        self.bad_tag = 0;
+        self.no_key = 0;
+        self.oversize = 0;
+        self.queue_full = 0;
+        self.last_report = Some(Instant::now());
+    }
+}
+
 #[derive(Parser, Debug, Clone)]
 #[command(about = "Receive files through unidirectional serial device")]
 struct Args {
@@ -69,6 +128,12 @@ struct Args {
         help = "Requested SO_RCVBUF size in bytes (best-effort, capped by kernel)"
     )]
     rcvbuf: i32,
+
+    #[arg(
+        long,
+        help = "File with the pre-shared key. When set, packets are decrypted and those without a valid HMAC are dropped."
+    )]
+    key_file: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -159,7 +224,15 @@ impl Stats {
 /// cannot smuggle oversized payloads (e.g. a 64 KB UDP-sized DATA chunk) into
 /// the per-batch buffer and trigger the 8 MB safety cap or silent FEC
 /// corruption.
-fn is_chunk_valid(packet: &Packet, state: &ReceiveState, pkg_type: u8) -> bool {
+///
+/// `authenticated` is true when the packet already passed the HMAC check; the
+/// tag covers the payload, so the weaker per-chunk MD5 is not recomputed.
+fn is_chunk_valid(
+    packet: &Packet,
+    state: &ReceiveState,
+    pkg_type: u8,
+    authenticated: bool,
+) -> bool {
     if let Some(ph) = &state.path_hash {
         if &packet.path_hash != ph {
             warn!("Path hash mismatch in chunk {}", packet.count);
@@ -183,6 +256,9 @@ fn is_chunk_valid(packet: &Packet, state: &ReceiveState, pkg_type: u8) -> bool {
             SHARD_SIZE
         );
         return false;
+    }
+    if authenticated {
+        return true;
     }
     let expected = md5_hex(&packet.data);
     if expected.as_bytes() != packet.data_hash.as_slice() {
@@ -911,18 +987,49 @@ fn main() {
     let _ = sock.set_broadcast(true);
     tune_rcvbuf(&sock, args.rcvbuf);
 
-    let (pkt_tx, pkt_rx) = mpsc::channel::<Vec<u8>>();
-    let (udp_tx, udp_rx) = mpsc::channel::<Packet>();
+    let auth: Option<Arc<PacketAuth>> = load_auth(args.key_file.as_deref());
+    let authenticated = auth.is_some();
+    debug_assert!(HEADER_SIZE + SHARD_SIZE + SEAL_OVERHEAD <= MAX_WIRE_PACKET);
+
+    let (pkt_tx, pkt_rx) = mpsc::sync_channel::<Vec<u8>>(PACKET_QUEUE_LEN);
+    let (udp_tx, udp_rx) = mpsc::sync_channel::<Packet>(UDP_QUEUE_LEN);
 
     let listen_sock = sock.try_clone().expect("clone socket");
     thread::spawn(move || {
         let mut buf = vec![0u8; 65535];
+        let mut drops = DropLog::new();
         loop {
             match listen_sock.recv_from(&mut buf) {
                 Ok((n, _)) => {
-                    if pkt_tx.send(buf[..n].to_vec()).is_err() {
-                        break;
+                    // Authenticate and decrypt here, on the socket thread,
+                    // so forged packets never reach the queue or the worker.
+                    let body = if n > MAX_WIRE_PACKET {
+                        drops.oversize += 1;
+                        None
+                    } else if let Some(auth) = &auth {
+                        let body = auth.open(&mut buf[..n]);
+                        if body.is_none() {
+                            drops.bad_tag += 1;
+                        }
+                        body
+                    } else {
+                        // No key here: plain packets pass unchecked, but
+                        // an encrypted one cannot be read without the key.
+                        if is_sealed(&buf[..n]) {
+                            drops.no_key += 1;
+                            None
+                        } else {
+                            Some(&buf[..n])
+                        }
+                    };
+                    if let Some(body) = body {
+                        match pkt_tx.try_send(body.to_vec()) {
+                            Ok(()) => {}
+                            Err(mpsc::TrySendError::Full(_)) => drops.queue_full += 1,
+                            Err(mpsc::TrySendError::Disconnected(_)) => break,
+                        }
                     }
+                    drops.report();
                 }
                 Err(e) => error!("Recv error: {}", e),
             }
@@ -1029,7 +1136,7 @@ fn main() {
                     );
                 }
                 PKG_TYPE_DATA if state_guard.file_path.is_some() => {
-                    if !state_guard.failed && is_chunk_valid(&packet, &state_guard, PKG_TYPE_DATA) {
+                    if !state_guard.failed && is_chunk_valid(&packet, &state_guard, PKG_TYPE_DATA, authenticated) {
                         let batch = batch_for_data(packet.count);
                         if batch > state_guard.current_batch {
                             advance_to_batch(&mut state_guard, batch);
@@ -1040,7 +1147,7 @@ fn main() {
                     }
                 }
                 PKG_TYPE_PARITY if state_guard.file_path.is_some() => {
-                    if !state_guard.failed && is_chunk_valid(&packet, &state_guard, PKG_TYPE_PARITY) {
+                    if !state_guard.failed && is_chunk_valid(&packet, &state_guard, PKG_TYPE_PARITY, authenticated) {
                         let batch = batch_for_parity(packet.count);
                         if batch > state_guard.current_batch {
                             advance_to_batch(&mut state_guard, batch);
@@ -1063,7 +1170,9 @@ fn main() {
                 }
                 PKG_TYPE_UDP if udp_forwarding_enabled => {
                     stats_guard.total_transferred += packet.data.len() as u64;
-                    let _ = udp_tx.send(packet);
+                    // Full queue: drop the fragment; its flow then fails
+                    // reassembly and is discarded by the forwarder.
+                    let _ = udp_tx.try_send(packet);
                 }
                 _ => {}
             }

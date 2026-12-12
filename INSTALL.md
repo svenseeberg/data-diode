@@ -132,6 +132,48 @@ package for the receiver.
 Use `rcctl set` rather than editing `/etc/rc.d/diode_*`: the scripts belong to the package and are
 replaced on updates.
 
+## Optional: encrypt and authenticate packets with a pre-shared key
+With a key configured on both sides, everything on the link is encrypted
+(AES-256) and the receiver only accepts packets that carry a valid HMAC from
+the sender. Without it, the link is in clear and anything that reaches the
+receiver's UDP port is accepted.
+
+Both sides need the same key. While only one side has it, no files get
+through, and the sender still deletes what it sends, so do not drop files
+into the send directory during the change.
+
+1. On the sender, create the key and make it readable by `diode` only:
+   ```sh
+   openssl rand -hex 32 > /etc/diode.key
+   chown diode /etc/diode.key
+   chmod 400 /etc/diode.key
+   ```
+1. Copy the same file to `/etc/diode.key` on the receiver with a USB drive or
+   by typing it in, with the same owner and mode. Do not send the key through
+   the diode: it would cross the link unprotected.
+1. Add `--key-file /etc/diode.key` to the flags on both sides and restart:
+   ```sh
+   rcctl set diode_send flags --directory /home/diode/send --key-file /etc/diode.key
+   rcctl restart diode_send
+   ```
+   ```sh
+   rcctl set diode_receive flags --directory /home/diode/receive --arduino /dev/cuaU0 --key-file /etc/diode.key
+   rcctl restart diode_receive
+   ```
+1. Check the log on both sides for `Packet encryption and authentication
+   enabled`. The receiver logs `Dropped packets: ...` when it rejects
+   something, e.g. because the keys differ.
+
+The key must be at least 32 bytes; surrounding whitespace is ignored. If the
+file is configured but missing or too short, the daemon refuses to start.
+
+Independently of the key, restrict the diode port to the diode interface on
+the receiver. Example for `/etc/pf.conf` (adjust interface and port, then
+`pfctl -f /etc/pf.conf`):
+```
+block in quick on ! axen0 proto udp to port 5005
+```
+
 ## Updating the diode
 Install the newer package the same way (sender first, then transfer it to the receiver) and restart
 the services:

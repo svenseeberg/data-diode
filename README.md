@@ -114,6 +114,26 @@ incoming packet as adversarial by default:
    shards. `bin/merge_files` independently verifies large reassembled files
    against the SHA256 manifest written by `bin/split_files`.
 
+8. **Optional packet encryption and authentication.** When both daemons are
+   started with `--key-file`, the sender encrypts every packet with
+   AES-256-CTR and appends a 16-byte HMAC-SHA256 tag (encrypt-then-MAC, both
+   keys derived from the pre-shared key in that file). Only the packet type
+   digit stays in clear; file names, sizes, hashes and payload are
+   encrypted. The receiver drops every packet whose tag is missing or wrong
+   before it is decrypted or decoded. Forged START, DATA, PARITY, END and
+   forwarded-UDP packets therefore never reach a file or the internal
+   network; to the receiver they are indistinguishable from packet loss.
+   Dropped packets are counted and logged at most every 10 s.
+   Without `--key-file` on either side nothing is encrypted or checked. If
+   only one side has the key, or the keys differ, nothing is accepted.
+   Limits: an observer still sees packet sizes and timing; packets recorded
+   earlier on the link can be replayed; and the key gives no protection once
+   the sender host, which holds it, is compromised.
+9. **Bounded queues.** The receiver drops datagrams larger than 2 KiB and
+   queues at most 16384 packets between its socket thread and the worker;
+   the sender queues at most 512 datagrams for UDP forwarding. Overflow is
+   dropped (and logged) instead of exhausting memory.
+
 The sender-side `diode_send` deletes each file after the END packet has been
 transmitted. If the END is lost (possible: it is retransmitted only 3 times
 and there is no ACK over a diode), there is a narrow window in which the
