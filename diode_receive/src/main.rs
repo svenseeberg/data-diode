@@ -923,32 +923,33 @@ fn forward_udp_packets(args: Args, rx: mpsc::Receiver<Packet>) {
 #[cfg(feature = "arduino")]
 struct Display {
     port: Box<dyn serialport::SerialPort>,
-    last_update: Instant,
+    /// Last frame written and when, to skip redundant writes.
+    last_frame: Option<(String, Instant)>,
 }
 
 #[cfg(feature = "arduino")]
 impl Display {
-    /// Minimum interval between display updates. The HD44780 over I2C runs at
-    /// roughly 500 chars/s while the serial link delivers ~3840 bytes/s, so
-    /// back-to-back updates can overflow the Arduino's 64-byte serial buffer.
-    /// A lost `\n` desyncs the sketch's row toggle and the display ends up
-    /// printing line 1 onto row 1 (and vice versa) for the rest of the run.
-    const MIN_INTERVAL: Duration = Duration::from_millis(250);
+    /// Interval between display frames. The Arduino only has a 64-byte
+    /// serial buffer and drains it at the speed of the HD44780 over I2C
+    /// (roughly 500 chars/s), while the serial link delivers ~3840 bytes/s.
+    /// A frame is 34 bytes, so two frames written back to back overflow the
+    /// buffer and bytes are lost. Losing just the leading `\r` makes the
+    /// sketch print line 1 off-screen and line 2 onto row 0, so both rows
+    /// show line 2. Frames are therefore only ever written from the display
+    /// thread, one per interval, never directly from the packet path.
+    const INTERVAL: Duration = Duration::from_millis(250);
+    /// An unchanged frame is rewritten this often, so a display that did
+    /// lose a byte (or an Arduino that was reset) recovers by itself.
+    const REFRESH: Duration = Duration::from_secs(5);
 
     fn new(device: &str) -> Option<Self> {
         match serialport::new(device, 38400).timeout(Duration::from_secs(1)).open() {
-            Ok(mut port) => {
+            Ok(port) => {
                 // Opening the serial port toggles DTR, which resets most
                 // Arduino boards. Wait for the bootloader to hand control
                 // back to the sketch before sending anything.
                 thread::sleep(Duration::from_secs(2));
-                let _ = port.write_all(b"\r                ");
-                let _ = port.write_all(b"\n                ");
-                let _ = port.flush();
-                Some(Self {
-                    port,
-                    last_update: Instant::now() - Self::MIN_INTERVAL,
-                })
+                Some(Self { port, last_frame: None })
             }
             Err(e) => {
                 error!("Failed to open serial port {}: {}", device, e);
@@ -957,13 +958,8 @@ impl Display {
         }
     }
 
-    fn update(&mut self, stats: &Stats, state: &ReceiveState, force: bool) {
-        let now = Instant::now();
-        if !force && now.duration_since(self.last_update) < Self::MIN_INTERVAL {
-            return;
-        }
-        self.last_update = now;
-
+    /// Build the 34-byte frame: `\r` + 16 chars + `\n` + 16 chars.
+    fn frame(stats: &Stats, state: &ReceiveState) -> String {
         let data_mb = (stats.total_transferred as f64) / 1024.0 / 1024.0;
         let (state_str, progress_str) = if state.file_path.is_some() {
             let progress = if state.file_size == 0 {
@@ -980,16 +976,37 @@ impl Display {
             state_str, stats.files_transferred, stats.files_failed
         );
         let line2_raw = format!("{:>5.1}MB{}", data_mb, progress_str);
-        let line1 = format!("{:<16.16}", line1_raw);
-        let line2 = format!("{:<16.16}", line2_raw);
-        // '\r' resets the sketch's row tracker so line1 always lands on row 0
-        // even if a previous update lost a byte. '\n' between the lines moves
-        // the cursor to row 1 for line2.
-        let _ = self.port.write_all(b"\r");
-        let _ = self.port.write_all(line1.as_bytes());
-        let _ = self.port.write_all(b"\n");
-        let _ = self.port.write_all(line2.as_bytes());
+        // '\r' resets the sketch's row tracker so line1 always lands on row 0.
+        // '\n' between the lines moves the cursor to row 1 for line2.
+        format!("\r{:<16.16}\n{:<16.16}", line1_raw, line2_raw)
+    }
+
+    /// Write `frame` unless it is already on the display and still fresh.
+    fn show(&mut self, frame: String) {
+        let now = Instant::now();
+        if let Some((last, at)) = &self.last_frame {
+            if *last == frame && now.duration_since(*at) < Self::REFRESH {
+                return;
+            }
+        }
+        let _ = self.port.write_all(frame.as_bytes());
         let _ = self.port.flush();
+        self.last_frame = Some((frame, now));
+    }
+
+    /// Redraw the display from the shared state, forever. The two locks are
+    /// taken together in the same order as the packet worker (state, then
+    /// stats) and released before the slow serial write.
+    fn run(mut self, stats: Arc<Mutex<Stats>>, state: Arc<Mutex<ReceiveState>>) {
+        loop {
+            let frame = {
+                let state = state.lock().unwrap_or_else(|p| p.into_inner());
+                let stats = stats.lock().unwrap_or_else(|p| p.into_inner());
+                Self::frame(&stats, &state)
+            };
+            self.show(frame);
+            thread::sleep(Self::INTERVAL);
+        }
     }
 }
 
@@ -1139,9 +1156,11 @@ fn main() {
     let state = Arc::new(Mutex::new(ReceiveState::new()));
 
     #[cfg(feature = "arduino")]
-    let display = args.arduino.as_deref().and_then(Display::new);
-    #[cfg(feature = "arduino")]
-    let display = Arc::new(Mutex::new(display));
+    if let Some(display) = args.arduino.as_deref().and_then(Display::new) {
+        let stats = Arc::clone(&stats);
+        let state = Arc::clone(&state);
+        thread::spawn(move || display.run(stats, state));
+    }
     #[cfg(not(feature = "arduino"))]
     {
         if args.arduino.is_some() {
@@ -1149,20 +1168,9 @@ fn main() {
         }
     }
 
-    #[cfg(feature = "arduino")]
-    {
-        if let Ok(mut d) = display.lock() {
-            if let Some(d) = d.as_mut() {
-                d.update(&stats.lock().unwrap(), &state.lock().unwrap(), true);
-            }
-        }
-    }
-
     let output_dir_worker = output_dir.clone();
     let stats_worker = Arc::clone(&stats);
     let state_worker = Arc::clone(&state);
-    #[cfg(feature = "arduino")]
-    let display_worker = Arc::clone(&display);
 
     let worker = thread::spawn(move || {
         while let Ok((raw, arrived)) = pkt_rx.recv() {
@@ -1195,7 +1203,6 @@ fn main() {
                 continue;
             }
             let pkt_type = packet.pkg_type;
-            let count = packet.count;
             // Poisoned-lock recovery (see below in the match).
             let mut state_guard = match state_worker.lock() {
                 Ok(g) => g,
@@ -1292,25 +1299,6 @@ fn main() {
             }
             drop(state_guard);
             drop(stats_guard);
-            #[cfg(feature = "arduino")]
-            {
-                let force = matches!(pkt_type, PKG_TYPE_START | PKG_TYPE_END);
-                if force || count % 1000 == 0 {
-                    if let Ok(mut d) = display_worker.lock() {
-                        if let Some(d) = d.as_mut() {
-                            d.update(
-                                &stats_worker.lock().unwrap(),
-                                &state_worker.lock().unwrap(),
-                                force,
-                            );
-                        }
-                    }
-                }
-            }
-            #[cfg(not(feature = "arduino"))]
-            {
-                let _ = count;
-            }
         }
     });
 
