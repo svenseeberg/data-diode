@@ -7,6 +7,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::net::UdpSocket;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -383,6 +384,36 @@ fn mark_failure(output_dir: &Path, rel_path: &str) {
         .open(&failed_path);
 }
 
+/// Delete `path` without making the caller wait for the filesystem to free
+/// its blocks. Unlinking a large file can take seconds (FFS on an SD card),
+/// and the packet worker must not stall that long: a START that replaces a
+/// big existing file would otherwise overflow the packet queue and lose the
+/// first batch. The file is renamed to a hidden sibling, which is quick and
+/// frees the name at once, and then unlinked on a separate thread.
+fn discard_file(path: &Path) {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let Some(parent) = path.parent() else {
+        let _ = fs::remove_file(path);
+        return;
+    };
+    let doomed = parent.join(format!(
+        ".diode-discard.{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    match fs::rename(path, &doomed) {
+        Ok(()) => {
+            thread::spawn(move || {
+                let _ = fs::remove_file(&doomed);
+            });
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn partial_path(output_dir: &Path, rel_path: &str) -> PathBuf {
     output_dir.join(format!("{}.partial", rel_path))
 }
@@ -422,7 +453,7 @@ fn new_file(
             log_safe(&prev)
         );
         state.output.take();
-        let _ = fs::remove_file(partial_path(output_dir, &prev));
+        discard_file(&partial_path(output_dir, &prev));
         mark_failure(output_dir, &prev);
         reset_transfer(state, stats, false);
     }
@@ -441,8 +472,8 @@ fn new_file(
         reset_transfer(state, stats, false);
         return;
     }
-    let _ = fs::remove_file(output_dir.join(&path));
-    let _ = fs::remove_file(partial_path(output_dir, &path));
+    discard_file(&output_dir.join(&path));
+    discard_file(&partial_path(output_dir, &path));
     let _ = fs::remove_file(output_dir.join(format!("{}.failed", path)));
     let output = match open_output_file(output_dir, &path, size) {
         Ok(f) => f,
@@ -673,7 +704,7 @@ fn finish_file(
     let partial = partial_path(output_dir, &rel_path);
 
     if state.failed {
-        let _ = fs::remove_file(&partial);
+        discard_file(&partial);
         mark_failure(output_dir, &rel_path);
         reset_transfer(state, stats, false);
         return;
@@ -697,7 +728,7 @@ fn finish_file(
                 log_safe(want),
                 got
             );
-            let _ = fs::remove_file(&partial);
+            discard_file(&partial);
             mark_failure(output_dir, &rel_path);
             reset_transfer(state, stats, false);
             return;
@@ -715,7 +746,7 @@ fn finish_file(
             "Failed to rename {:?} (safe: {:?}) -> {:?}: {}",
             rel_path, safe, final_path.display(), e
         );
-        let _ = fs::remove_file(&partial);
+        discard_file(&partial);
         mark_failure(output_dir, &rel_path);
         reset_transfer(state, stats, false);
         return;
