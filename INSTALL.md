@@ -47,7 +47,9 @@
 1. Connect the USB Ethernet adapters to the fiber converters.
 1. Use the fiber signal splitter to send the Tx signal from the sender back into the sender Rx and into the receiver Rx.
 1. Set up the power supply for both RPis.
-1. Optional: Flash the `arduino/arduino.ino` file on the Arduino.
+1. Optional: Flash the `SerialMonitor/SerialMonitor.ino` sketch on the Arduino, or
+   flash the prebuilt `arduino_lcd-<board>.hex` from the release page with avrdude:
+   `avrdude -p atmega328p -c arduino -P <port> -b 115200 -U flash:w:arduino_lcd-uno.hex:i`
 1. Optional: Connect the Arduino via USB to the receiving RPi.
 
 ## Configure UEFI and install OpenBSD

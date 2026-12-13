@@ -60,3 +60,23 @@ jobs:
           ec=${PIPESTATUS[0]}
           echo "test_diode.sh exited with status $ec" >&2
           exit $ec
+
+  arduino-sketch:
+    name: Compile Arduino LCD sketch
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install arduino-cli
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install AVR core and LCD library
+        run: |
+          set -euo pipefail
+          arduino-cli core update-index
+          arduino-cli core install arduino:avr
+          arduino-cli lib install hd44780
+
+      - name: Compile SerialMonitor sketch
+        run: arduino-cli compile --fqbn arduino:avr:uno SerialMonitor

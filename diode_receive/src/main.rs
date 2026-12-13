@@ -933,13 +933,12 @@ impl Display {
     /// serial buffer and drains it at the speed of the HD44780 over I2C
     /// (roughly 500 chars/s), while the serial link delivers ~3840 bytes/s.
     /// A frame is 34 bytes, so two frames written back to back overflow the
-    /// buffer and bytes are lost. Losing just the leading `\r` makes the
-    /// sketch print line 1 off-screen and line 2 onto row 0, so both rows
-    /// show line 2. Frames are therefore only ever written from the display
-    /// thread, one per interval, never directly from the packet path.
+    /// buffer and bytes are lost. A lost `\n` swaps the two rows until the
+    /// Arduino is reset. Frames are therefore only ever written from the
+    /// display thread, one per interval, never directly from the packet path.
     const INTERVAL: Duration = Duration::from_millis(250);
-    /// An unchanged frame is rewritten this often, so a display that did
-    /// lose a byte (or an Arduino that was reset) recovers by itself.
+    /// An unchanged frame is rewritten this often, so the display fills in
+    /// again after the Arduino was reset or power-cycled.
     const REFRESH: Duration = Duration::from_secs(5);
 
     fn new(device: &str) -> Option<Self> {
@@ -958,7 +957,14 @@ impl Display {
         }
     }
 
-    /// Build the 34-byte frame: `\r` + 16 chars + `\n` + 16 chars.
+    /// Build the 34-byte frame: 16 chars + `\n` + 16 chars + `\n`.
+    ///
+    /// The only control character the sketch is guaranteed to understand is
+    /// `\n`, which toggles between row 0 and row 1. Every frame must contain
+    /// exactly two of them so that it ends on the row it started on. Do not
+    /// send `\r`: sketches flashed before it was added to
+    /// `SerialMonitor.ino` print it as a character, which leaves one toggle
+    /// per frame and puts line 2 on both rows.
     fn frame(stats: &Stats, state: &ReceiveState) -> String {
         let data_mb = (stats.total_transferred as f64) / 1024.0 / 1024.0;
         let (state_str, progress_str) = if state.file_path.is_some() {
@@ -976,9 +982,7 @@ impl Display {
             state_str, stats.files_transferred, stats.files_failed
         );
         let line2_raw = format!("{:>5.1}MB{}", data_mb, progress_str);
-        // '\r' resets the sketch's row tracker so line1 always lands on row 0.
-        // '\n' between the lines moves the cursor to row 1 for line2.
-        format!("\r{:<16.16}\n{:<16.16}", line1_raw, line2_raw)
+        format!("{:<16.16}\n{:<16.16}\n", line1_raw, line2_raw)
     }
 
     /// Write `frame` unless it is already on the display and still fresh.

@@ -127,6 +127,11 @@ Configuration file `etc/openbsd-mirror.conf` tracks which packages to download v
 
 - **USB Ethernet chipset:** ASIX AX88179 required for OpenBSD `axen0` driver
 - **Arduino:** Optional LCD display on `/dev/cuaU0` (OpenBSD) or `/dev/ttyUSB0/USB1` (Linux)
+- **LCD protocol:** `diode_receive` sends `<16 chars>\n<16 chars>\n` per frame,
+  from a dedicated thread, at most one frame per 250 ms. `\n` toggles the LCD
+  row. Do not send `\r`: deployed Arduinos may run a sketch that predates it,
+  and they then show line 2 on both rows. Releases ship the sketch as
+  `arduino_lcd-<board>.hex` (built by the `firmware` job in `release.yml`).
 - **USB ports:** Use USB 3 (blue) for best performance
 
 ## Known Issues

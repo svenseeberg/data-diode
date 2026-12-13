@@ -132,9 +132,56 @@ jobs:
           path: dist/
           retention-days: 7
 
+  firmware:
+    name: Build Arduino LCD firmware (${{ matrix.board }})
+    needs: [tag]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # ATmega328P boards the SerialMonitor sketch is used on.
+        board: [uno, nano]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install arduino-cli
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install AVR core and LCD library
+        run: |
+          set -euo pipefail
+          arduino-cli core update-index
+          arduino-cli core install arduino:avr
+          arduino-cli lib install hd44780
+
+      - name: Compile SerialMonitor sketch
+        run: |
+          set -euo pipefail
+          arduino-cli compile --fqbn "arduino:avr:${{ matrix.board }}" \
+            --output-dir build SerialMonitor
+          mkdir -p dist
+          # Application image only; the board's bootloader stays in place
+          # and is what avrdude talks to when flashing over USB.
+          cp build/SerialMonitor.ino.hex "dist/arduino_lcd-${{ matrix.board }}.hex"
+          ls -l dist/
+          # Intel HEX: every line is a ':' record, the last one is EOF.
+          grep -qv '^:' dist/*.hex && { echo "FATAL: not an Intel HEX file" >&2; exit 1; }
+          [ "$(tail -n1 dist/*.hex | tr -d '\r')" = ":00000001FF" ]
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-arduino-${{ matrix.board }}
+          path: dist/
+          retention-days: 7
+
   publish:
     name: Create GitHub release
-    needs: [tag, build]
+    needs: [tag, build, firmware]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -175,7 +222,7 @@ jobs:
           [[ "${VERSION}" == *rc* ]] && PRERELEASE="--prerelease"
 
           cd dist
-          sha256sum diode-*.tgz diode_send-* diode_receive-* > SHA256SUMS
+          sha256sum diode-*.tgz diode_send-* diode_receive-* arduino_lcd-*.hex > SHA256SUMS
           cat SHA256SUMS
 
           {
@@ -220,11 +267,25 @@ jobs:
             echo "chmod 0755 /usr/local/bin/diode_send"
             echo "~~~"
             echo ""
+            echo "## Arduino LCD firmware (optional)"
+            echo ""
+            echo "The \`arduino_lcd-*.hex\` assets are the compiled \`SerialMonitor\` sketch for"
+            echo "the status display, one per board. They can be flashed from the receiver"
+            echo "itself with avrdude (\`pkg_add avrdude\`), so the Arduino can stay plugged in:"
+            echo ""
+            echo "~~~"
+            echo "rcctl stop diode_receive"
+            echo "avrdude -p atmega328p -c arduino -P /dev/cuaU0 -b 115200 -U flash:w:arduino_lcd-uno.hex:i"
+            echo "rcctl start diode_receive"
+            echo "~~~"
+            echo ""
+            echo "Nano boards with the old bootloader need \`-b 57600\`."
+            echo ""
             echo "Checksums are in \`SHA256SUMS\`."
           } > ../release-notes.md
           cat ../release-notes.md
 
-          ASSETS=(diode-*.tgz diode_send-* diode_receive-* SHA256SUMS)
+          ASSETS=(diode-*.tgz diode_send-* diode_receive-* arduino_lcd-*.hex SHA256SUMS)
           if gh release view "$TAG" --repo "${REPO}" &>/dev/null; then
             echo "Updating existing release ${TAG} (re-run)."
             gh release upload "$TAG" --repo "${REPO}" --clobber "${ASSETS[@]}"
